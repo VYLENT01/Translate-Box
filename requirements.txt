@@ -1,0 +1,7 @@
+mss
+pytesseract
+Pillow
+deep-translator
+keyboard
+arabic-reshaper
+python-bidi
