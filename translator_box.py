@@ -1,6 +1,9 @@
 import ctypes
 ctypes.windll.shcore.SetProcessDpiAwareness(1)
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
 import keyboard
 import pytesseract
 from mss import MSS
@@ -14,31 +17,47 @@ from bidi.algorithm import get_display
 # بخش اول: OCR Reader
 # ==========================================================
 class OCRReader:
-    def __init__(self, tesseract_path):
+    def __init__(self, tesseract_path, upscale=2.0, min_conf=45):
         pytesseract.pytesseract.tesseract_cmd = tesseract_path
+        # FIX #8: small subtitle text is a common OCR failure mode.
+        # Upscaling before OCR + a slightly higher confidence floor cuts
+        # down on garbage words that were poisoning translations.
+        self.upscale = upscale
+        self.min_conf = min_conf
 
     def read_screen(self, monitor_box):
         with MSS() as sct:
             screenshot = sct.grab(monitor_box)
             img = Image.frombytes('RGB', (screenshot.width, screenshot.height), screenshot.rgb)
-            img_gray = img.convert('L')
+
+            if self.upscale and self.upscale != 1.0:
+                new_size = (int(img.width * self.upscale), int(img.height * self.upscale))
+                ocr_img = img.resize(new_size, Image.LANCZOS)
+            else:
+                ocr_img = img
+
+            img_gray = ocr_img.convert('L')
 
             data = pytesseract.image_to_data(
                 img_gray, config='--psm 6', output_type=pytesseract.Output.DICT
             )
 
+            scale = self.upscale if self.upscale else 1.0
             valid_words = []
             for i in range(len(data['text'])):
-                if int(data['conf'][i]) > 30:
+                if int(data['conf'][i]) > self.min_conf and data['text'][i].strip():
                     valid_words.append({
                         'text': data['text'][i],
-                        'left': data['left'][i],
-                        'top': data['top'][i],
-                        'width': data['width'][i],
-                        'height': data['height'][i]
+                        # scale coordinates back down to the ORIGINAL (non-upscaled)
+                        # image, since that's what we render/blur on screen
+                        'left': data['left'][i] / scale,
+                        'top': data['top'][i] / scale,
+                        'width': data['width'][i] / scale,
+                        'height': data['height'][i] / scale
                     })
 
             lines_data = self._group_into_lines(valid_words)
+            # return the ORIGINAL (not upscaled) screenshot for rendering
             return img, lines_data
 
     def _group_into_lines(self, words):
@@ -77,25 +96,54 @@ class OCRReader:
 # بخش دوم: Translation Manager (ترجمه خط به خط + کش)
 # ==========================================================
 class TranslationManager:
-    def __init__(self):
-        self.translator = GoogleTranslator(source='en', target='fa')
+    def __init__(self, source='en', target='fa'):
+        # FIX #8: source was hardcoded to 'en'. Pass source='auto' if your
+        # source material isn't always English.
+        self.translator = GoogleTranslator(source=source, target=target)
         self.cache = {}
+        self._lock = threading.Lock()
 
     def translate_line(self, text):
         text = text.strip()
         if not text:
             return ""
-        if text in self.cache:
-            return self.cache[text]
+        with self._lock:
+            cached = self.cache.get(text)
+        if cached is not None:
+            return cached
         try:
             result = self.translator.translate(text)
-            self.cache[text] = result
-            return result
         except Exception:
-            return ""
+            result = ""
+        with self._lock:
+            self.cache[text] = result
+        return result
+
+    def translate_lines_parallel(self, texts, max_workers=6):
+        """
+        FIX #6: translate all lines of a frame concurrently instead of
+        sequentially. Each call is a blocking network request; doing them
+        one after another means total latency = N * request_time. Running
+        them in a small thread pool collapses that to roughly one
+        request_time (Python threads are fine here since translate_line
+        is I/O-bound, waiting on the network, not CPU-bound).
+        """
+        results = [""] * len(texts)
+        if not texts:
+            return results
+        with ThreadPoolExecutor(max_workers=max_workers) as ex:
+            future_to_idx = {ex.submit(self.translate_line, t): i for i, t in enumerate(texts)}
+            for fut in future_to_idx:
+                idx = future_to_idx[fut]
+                try:
+                    results[idx] = fut.result()
+                except Exception:
+                    results[idx] = ""
+        return results
 
     def clear_cache(self):
-        self.cache.clear()
+        with self._lock:
+            self.cache.clear()
 
 
 # ==========================================================
@@ -104,6 +152,10 @@ class TranslationManager:
 class TextRenderer:
     def __init__(self, font_path):
         self.font_path = font_path
+        # FIX #7: cache the (font_size, wrapped_lines) result per
+        # (text, box_w, box_h) so the "search every size from tall to 8"
+        # loop only runs once per distinct line, not every 300ms.
+        self._font_cache = {}
 
     def render(self, base_img, lines_data, translations):
         if not lines_data:
@@ -112,6 +164,11 @@ class TextRenderer:
         img = base_img.copy().convert('RGBA')
 
         # --- مرحله ۱: اعمال افکت شیشه‌ای روی باکس هر خط ---
+        # NOTE: this still runs every frame on purpose. The pixels under the
+        # box change every frame (it's video), so skipping the blur when the
+        # *text* hasn't changed would leave a stale, un-blurred video frame
+        # showing through. What we optimize instead is the cost of the blur
+        # itself (see _apply_glass).
         for line, fa_text in zip(lines_data, translations):
             if not fa_text:
                 continue
@@ -139,9 +196,17 @@ class TextRenderer:
         if x1 <= x0 or y1 <= y0:
             return
 
-        # بلور منطقه برای محو کردن متن اصلی
+        # FIX #2 (real perf win, not skipping the blur): downscale the
+        # region before blurring, then scale back up. GaussianBlur cost
+        # scales with pixel count, so blurring a region at 1/4 area is
+        # roughly ~4x cheaper, and since we're already about to blur it,
+        # the extra softness from the resize is not visually noticeable.
         region = img.crop((x0, y0, x1, y1))
-        blurred = region.filter(ImageFilter.GaussianBlur(radius=3))
+        w, h = region.size
+        small_w, small_h = max(1, w // 3), max(1, h // 3)
+        small = region.resize((small_w, small_h), Image.BILINEAR)
+        small_blurred = small.filter(ImageFilter.GaussianBlur(radius=2))
+        blurred = small_blurred.resize((w, h), Image.BILINEAR)
         img.paste(blurred, (x0, y0))
 
         # تیرگی شیشه‌ای متعادل (نه خیلی تیره، نه خیلی روشن)
@@ -153,41 +218,52 @@ class TextRenderer:
         max_w = line['width']
         max_h = line['height']
 
-        best_size = 8
-        best_visual_lines = []
+        # FIX #7: cache key groups lines that will pick the same font/wrap
+        cache_key = (fa_text, round(max_w), round(max_h))
+        cached = self._font_cache.get(cache_key)
 
-        # جستجوی بهترین سایز فونت از بزرگ به کوچک
-        for size in range(int(max_h) + 2, 7, -1):
-            try:
-                font = ImageFont.truetype(self.font_path, size)
-            except Exception:
-                continue
-
-            visual_lines = self._wrap_persian_text(fa_text, font, max_w - 6, draw)
-            if not visual_lines:
-                continue
-
-            ascent, descent = font.getmetrics()
-            line_h = ascent + descent + 2
-            total_h = len(visual_lines) * line_h
-            total_w = max(
-                (draw.textlength(vl, font=font) for vl in visual_lines),
-                default=0
-            )
-
-            if total_h <= max_h + 4 and total_w <= max_w + 6:
-                best_size = size
-                best_visual_lines = visual_lines
-                break
-
-        # اگر هیچ سایزی جا نشد، کوچکترین سایز را استفاده کن
-        if not best_visual_lines:
-            font = ImageFont.truetype(self.font_path, 8)
-            best_visual_lines = self._wrap_persian_text(fa_text, font, max_w - 6, draw)
-            if not best_visual_lines:
-                best_visual_lines = [get_display(arabic_reshaper.reshape(fa_text))]
-        else:
+        if cached is not None:
+            best_size, best_visual_lines = cached
             font = ImageFont.truetype(self.font_path, best_size)
+        else:
+            best_size = 8
+            best_visual_lines = []
+
+            # step by 2 instead of 1: halves the number of font loads /
+            # wrap attempts with negligible visual difference in final size
+            for size in range(int(max_h) + 2, 7, -2):
+                try:
+                    font = ImageFont.truetype(self.font_path, size)
+                except Exception:
+                    continue
+
+                visual_lines = self._wrap_persian_text(fa_text, font, max_w - 6, draw)
+                if not visual_lines:
+                    continue
+
+                ascent, descent = font.getmetrics()
+                line_h = ascent + descent + 2
+                total_h = len(visual_lines) * line_h
+                total_w = max(
+                    (draw.textlength(vl, font=font) for vl in visual_lines),
+                    default=0
+                )
+
+                if total_h <= max_h + 4 and total_w <= max_w + 6:
+                    best_size = size
+                    best_visual_lines = visual_lines
+                    break
+
+            if not best_visual_lines:
+                font = ImageFont.truetype(self.font_path, 8)
+                best_size = 8
+                best_visual_lines = self._wrap_persian_text(fa_text, font, max_w - 6, draw)
+                if not best_visual_lines:
+                    best_visual_lines = [get_display(arabic_reshaper.reshape(fa_text))]
+            else:
+                font = ImageFont.truetype(self.font_path, best_size)
+
+            self._font_cache[cache_key] = (best_size, best_visual_lines)
 
         ascent, descent = font.getmetrics()
         line_h = ascent + descent + 2
@@ -242,7 +318,7 @@ class TextRenderer:
 class OverlayUI:
     def __init__(self):
         self.ocr = OCRReader(r'C:\Program Files\Tesseract-OCR\tesseract.exe')
-        self.translator = TranslationManager()
+        self.translator = TranslationManager(source='en', target='fa')
         self.renderer = TextRenderer(r"C:\Windows\Fonts\tahoma.ttf")
 
         # تنظیمات پنجره
@@ -263,6 +339,9 @@ class OverlayUI:
         self.monitor_box = None
         self.last_signature = None
         self.cached_translations = []
+        # FIX #1: guards against overlapping worker threads if a frame
+        # somehow takes longer than expected
+        self._worker_running = False
 
         # بایند ماوس
         self.canvas.bind("<ButtonPress-1>", self.on_press)
@@ -356,49 +435,61 @@ class OverlayUI:
         self.make_click_through()
 
     # --- چرخه اصلی ترجمه ---
+    # FIX #1 + #6: the heavy work (screenshot, OCR, translation) now runs on
+    # a background thread. Only the final canvas update touches Tkinter, and
+    # it does so via root.after(0, ...), which is the only thread-safe way
+    # to hand results back to the main thread.
     def translate_loop(self):
-        if not self.monitor_box:
+        if not self.monitor_box or self._worker_running:
             return
+        box = dict(self.monitor_box)  # snapshot, in case the user redraws mid-frame
+        self._worker_running = True
+        threading.Thread(target=self._worker, args=(box,), daemon=True).start()
 
+    def _worker(self, box):
         try:
-            self.root.update()
-
-            # ۱. گرفتن اسکرین‌شات + OCR
-            img, lines_data = self.ocr.read_screen(self.monitor_box)
-
-            # ۲. بررسی تغییر متن — فقط اگر متن تغییر کرد ترجمه کن
-            current_signature = "|".join([l['text'] for l in lines_data])
+            img, lines_data = self.ocr.read_screen(box)
+            current_signature = "|".join(l['text'] for l in lines_data)
 
             if current_signature != self.last_signature:
-                self.last_signature = current_signature
-                self.cached_translations = []
-                for line in lines_data:
-                    fa = self.translator.translate_line(line['text'])
-                    self.cached_translations.append(fa)
-
-            # ۳. رندر در هر فریم (حتی اگر متن تغییر نکرده، تصویر زیر ممکن است عوض شود)
-            if lines_data and self.cached_translations:
-                final_img = self.renderer.render(
-                    img, lines_data, self.cached_translations
-                )
+                texts = [l['text'] for l in lines_data]
+                translations = self.translator.translate_lines_parallel(texts)
             else:
-                final_img = img  # متنی پیدا نشد، فقط تصویر خام
+                translations = self.cached_translations
 
-            # ۴. نمایش
-            if final_img:
-                tk_img = ImageTk.PhotoImage(final_img)
-                self.canvas.delete("all")
-                self.canvas.create_image(0, 0, anchor=tk.NW, image=tk_img)
-                self.canvas.image = tk_img
-
+            self.root.after(0, self._on_worker_done, img, lines_data, translations, current_signature, box)
         except Exception as e:
-            print(f"Error in loop: {e}")
+            print(f"Error in worker: {e}")
+            self.root.after(0, self._on_worker_error, box)
 
-        if self.monitor_box:
+    def _on_worker_done(self, img, lines_data, translations, signature, box):
+        self._worker_running = False
+        self.last_signature = signature
+        self.cached_translations = translations
+
+        if lines_data and translations:
+            final_img = self.renderer.render(img, lines_data, translations)
+        else:
+            final_img = img
+
+        if final_img:
+            tk_img = ImageTk.PhotoImage(final_img)
+            self.canvas.delete("all")
+            self.canvas.create_image(0, 0, anchor=tk.NW, image=tk_img)
+            self.canvas.image = tk_img
+
+        if self.monitor_box == box:
+            self.root.after(300, self.translate_loop)
+
+    def _on_worker_error(self, box):
+        self._worker_running = False
+        if self.monitor_box == box:
             self.root.after(300, self.translate_loop)
 
     def run(self):
-        keyboard.add_hotkey('ctrl+alt+t', self.start_draw_mode)
+        # FIX #4: keyboard's listener thread must never touch Tkinter
+        # directly. Marshal every hotkey callback onto the main thread.
+        keyboard.add_hotkey('ctrl+alt+t', lambda: self.root.after(0, self.start_draw_mode))
 
         def check_esc():
             if self.is_drawing_mode:
@@ -408,7 +499,7 @@ class OverlayUI:
                 self.canvas.delete("all")
                 self.root.attributes('-alpha', 0.0)
 
-        keyboard.add_hotkey('escape', check_esc)
+        keyboard.add_hotkey('escape', lambda: self.root.after(0, check_esc))
         self.root.mainloop()
 
 
